@@ -88,3 +88,6 @@ source <(fzf --zsh)
 
 export PATH="/usr/local/opt/rustup/bin:$PATH"
 
+
+# opencode
+export PATH=/Users/isaac/.opencode/bin:$PATH
