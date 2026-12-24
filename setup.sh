@@ -2,13 +2,20 @@
 set -e
 
 # Array of names to stow
-names=("bat" "btop" "git" "mc" "zsh" "oh-my-posh" "wallpapers" "yabai" "ghostty" "tmux" "nvim" "yazi" "sesh" "skhd")
+names=("bat" "btop" "git" "mc" "zsh" "oh-my-posh" "wallpapers" "yabai" "ghostty" "tmux" "nvim" "yazi" "sesh" "skhd" "claude")
 
 for name in "${names[@]}"; do
   echo "Running: stow --target $HOME $name"
   stow --target "$HOME" "$name"
   echo "Successfully stowed: $name"
 done
+
+echo "Enabling pstack in Claude Code"
+settings="$HOME/.claude/settings.json"
+[ -f "$settings" ] || echo '{}' > "$settings"
+jq '.extraKnownMarketplaces["cursor-plugins"].source = {"source": "github", "repo": "cursor/plugins"}
+    | .enabledPlugins["pstack@cursor-plugins"] = true' "$settings" > "$settings.new" && mv "$settings.new" "$settings"
+echo "Successfully enabled pstack (Claude Code installs it in its next session)"
 
 echo "Rebuilding bat cache file"
 bat cache --build
