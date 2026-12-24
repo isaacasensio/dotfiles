@@ -1,4 +1,4 @@
-# Aliases for both systems. system.sh has the commands that differ by system, macos.sh the Mac-only ones.
+# Aliases for both systems. system.sh has the commands that differ by system.
 
 # File system
 alias ls='eza -lh --group-directories-first --icons=always'
@@ -40,7 +40,6 @@ n() { if [ "$#" -eq 0 ]; then command nvim . ; else command nvim "$@"; fi; }
 alias vim='nvim'
 alias g='git'
 alias d='docker'
-alias r='rails'
 # Coding agents and multiplexers, as Omarchy's
 alias c='opencode --auto'
 alias cx='printf "\033[2J\033[3J\033[H" && claude --permission-mode auto'
