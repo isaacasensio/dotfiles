@@ -70,7 +70,6 @@ zstyle ':fzf-tab:complete:__zoxide_z:*' fzf-preview 'ls --color $realpath'
 [[ ! -f ~/.aliases ]] || source ~/.aliases
 [[ ! -f ~/.dockerfunc ]] || source ~/.dockerfunc
 [[ ! -f ~/.functions ]] || source ~/.functions
-[[ ! -f ~/.vagrantfunc ]] || source ~/.vagrantfunc
 
 # Work related Customizations
 if [ -d ~/.dotfiles-work ]; then
