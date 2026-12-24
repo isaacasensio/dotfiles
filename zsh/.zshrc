@@ -67,9 +67,7 @@ zstyle ':fzf-tab:complete:cd:*' fzf-preview 'ls --color $realpath'
 zstyle ':fzf-tab:complete:__zoxide_z:*' fzf-preview 'ls --color $realpath'
 
 # Customizations
-[[ ! -f ~/.aliases ]] || source ~/.aliases
-[[ ! -f ~/.dockerfunc ]] || source ~/.dockerfunc
-[[ ! -f ~/.functions ]] || source ~/.functions
+[[ ! -f ~/.config/shell/init.sh ]] || source ~/.config/shell/init.sh
 
 # Work related Customizations
 if [ -d ~/.dotfiles-work ]; then

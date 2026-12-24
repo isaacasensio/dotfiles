@@ -1,4 +1,3 @@
-#!/bin/bash
 # Bash wrappers for docker run commands
 
 

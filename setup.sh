@@ -2,7 +2,7 @@
 set -e
 
 # Array of names to stow
-names=("bat" "btop" "git" "mc" "zsh" "oh-my-posh" "wallpapers" "ghostty" "tmux" "nvim" "yazi" "sesh" "skhd" "claude")
+names=("bat" "btop" "git" "mc" "zsh" "shell" "oh-my-posh" "wallpapers" "ghostty" "tmux" "nvim" "yazi" "sesh" "skhd" "claude")
 
 for name in "${names[@]}"; do
   echo "Running: stow --target $HOME $name"

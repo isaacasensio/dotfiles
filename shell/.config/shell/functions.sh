@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+# Functions for both systems (zsh on the Mac, bash on Linux).
 
 # Create a new directory and enter it
 function mkd() {
@@ -111,11 +111,9 @@ function gz() {
 # Syntax-highlight JSON strings or files
 # Usage: `json '{"foo":42}'` or `echo '{"foo":42}' | json`
 function json() {
-	if [ -t 0 ]; then # argument
-		python -mjson.tool <<< "$*" | pygmentize -l javascript;
-	else # pipe
-		python -mjson.tool | pygmentize -l javascript;
-	fi;
+	{ if [ -t 0 ]; then printf '%s' "$*"; else cat; fi; } | python3 -m json.tool | {
+		if command -v pygmentize >/dev/null; then pygmentize -l javascript; else cat; fi
+	}
 }
 
 # Run `dig` and display the most useful info
@@ -176,4 +174,26 @@ function o() {
 # small enough for one screen.
 function tre() {
 	tree -aC -I '.git|node_modules|bower_components' --dirsfirst "$@" | less -FRNX;
+}
+
+# Copy stdin to the clipboard: pbcopy on the Mac; over SSH, the terminal's clipboard (OSC 52, which
+# Ghostty and tmux pass on); else Wayland's
+clip() {
+	if command -v pbcopy >/dev/null; then
+		pbcopy
+	elif [ -n "$SSH_TTY" ]; then
+		printf '\033]52;c;%s\a' "$(base64 | tr -d '\n')" > "$SSH_TTY"
+	else
+		wl-copy
+	fi
+}
+
+# Copy my public key to the clipboard (ed25519 first, else RSA)
+pubkey() {
+	local key
+	for key in ~/.ssh/id_ed25519.pub ~/.ssh/id_rsa.pub; do
+		[ -f "$key" ] && clip < "$key" && echo "=> $key copied to the clipboard." && return
+	done
+	echo "No public key in ~/.ssh" >&2
+	return 1
 }
