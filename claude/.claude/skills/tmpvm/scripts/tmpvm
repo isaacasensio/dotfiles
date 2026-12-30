@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""tmpvm: throwaway test VMs on the Proxmox homelab (pve1/pve2/pve3).
+
+Runs on the workstation (drives the nodes over `ssh root@<node>`) or on a Proxmox node itself (the reaper timer).
+Only touches VMs that carry the `tmpvm` tag AND have a VMID in 900-999, so it can never destroy a real VM.
+Standard library only: the nodes run it with their own python3.
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+ENTRY_HOSTS = os.environ.get("TMPVM_PVE_HOSTS", "192.168.30.5 192.168.30.6 192.168.30.7").split()
+VMID_MIN, VMID_MAX = 900, 999
+TAG = "tmpvm"
+VM_USER = os.environ.get("TMPVM_USER", "isaac")
+DEFAULT_TTL = os.environ.get("TMPVM_TTL", "24h")
+SSH_KEY_FILES = [os.path.expanduser(p) for p in
+                 os.environ.get("TMPVM_SSH_KEYS", "~/.ssh/id_ed25519.pub ~/.ssh/id_rsa.pub").split()]
+# Official cloud images. `tmpvm build-images` turns each into a template on every node (VMID 91<slot><nodeid>,
+# name tmpvm-<image>), with qemu-guest-agent baked in, packages upgraded and the machine-id wiped (clones that
+# share a machine-id share a DHCP client id, so the router gives them all the same IP).
+IMAGES = {
+    "ubuntu-26.04": {"slot": 0, "file": "ubuntu-26.04-server-cloudimg-amd64.img", "algo": "sha256",
+                     "base": "https://cloud-images.ubuntu.com/releases/26.04/release", "sums": "SHA256SUMS"},
+    "ubuntu-24.04": {"slot": 1, "file": "ubuntu-24.04-server-cloudimg-amd64.img", "algo": "sha256",
+                     "base": "https://cloud-images.ubuntu.com/releases/24.04/release", "sums": "SHA256SUMS"},
+    "debian-13": {"slot": 2, "file": "debian-13-genericcloud-amd64.qcow2", "algo": "sha512",
+                  "base": "https://cloud.debian.org/images/cloud/trixie/latest", "sums": "SHA512SUMS"},
+}
+ALIASES = {"ubuntu": "ubuntu-26.04", "26.04": "ubuntu-26.04", "24.04": "ubuntu-24.04",
+           "debian": "debian-13", "trixie": "debian-13", "13": "debian-13"}
+DEFAULT_IMAGE = "ubuntu-26.04"
+TEMPLATE_DISK_GB = 8
+IMAGE_DIR = "/var/lib/vz/tmpvm-images"
+SNIPPET = "tmpvm-build.yaml"
+# vendor-data for the one-off template build boot; Proxmox's own user-data (ciupgrade) does the apt upgrade
+BUILD_VENDOR_DATA = """#cloud-config
+package_update: true
+package_upgrade: true
+packages: [qemu-guest-agent]
+runcmd:
+  - [systemctl, enable, qemu-guest-agent]
+  - [sh, -c, "apt-get clean; cloud-init clean --logs --seed || cloud-init clean --logs; rm -f /etc/ssh/ssh_host_* /var/lib/dbus/machine-id; truncate -s 0 /etc/machine-id; sync"]
+  - [systemctl, poweroff]
+"""
+
+
+def template_name(image):
+    return "tmpvm-" + image.replace(".", "")
+
+
+def template_vmid(image, nodeid):
+    return 9100 + IMAGES[image]["slot"] * 10 + int(nodeid)
+NODE_SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+# Throwaway VMs reuse IPs and get fresh host keys: never pin them.
+VM_SSH = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+          "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"]
+REAPER_PATH = "/usr/local/sbin/tmpvm"
+ON_PVE = os.path.isdir("/etc/pve")
+
+
+def log(msg):
+    print(f"tmpvm: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg, code=1):
+    log(f"error: {msg}")
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- cluster access
+
+class Cluster:
+    def __init__(self):
+        self._entry = None
+        self._nodes = None
+        self._local = None
+
+    def _ssh(self, host, cmd, input=None, check=True, capture=True, timeout=None):
+        if ON_PVE and host == "localhost":
+            argv = ["sh", "-c", cmd]
+        else:
+            argv = ["ssh", *NODE_SSH, f"root@{host}", cmd]
+        p = subprocess.run(argv, input=input, text=True, timeout=timeout,
+                           stdout=subprocess.PIPE if capture else None,
+                           stderr=subprocess.PIPE if capture else None)
+        if check and p.returncode != 0:
+            raise RuntimeError(f"`{cmd}` on {host} failed ({p.returncode}): {(p.stderr or '').strip()}")
+        return p
+
+    @property
+    def entry(self):
+        if self._entry is None:
+            if ON_PVE:
+                self._entry = "localhost"
+            else:
+                for h in ENTRY_HOSTS:
+                    try:
+                        if self._ssh_raw(h, "pvesh get /version >/dev/null").returncode == 0:
+                            self._entry = h
+                            break
+                    except subprocess.TimeoutExpired:
+                        pass
+                if self._entry is None:
+                    die(f"no Proxmox node reachable over ssh as root ({', '.join(ENTRY_HOSTS)})")
+        return self._entry
+
+    def _ssh_raw(self, host, cmd):
+        return subprocess.run(["ssh", *NODE_SSH, f"root@{host}", cmd], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+
+    def pvesh(self, path, *args):
+        cmd = shlex.join(["pvesh", "get", path, *args, "--output-format", "json"])
+        out = self._ssh("localhost" if ON_PVE else self.entry, cmd).stdout
+        return json.loads(out) if out.strip() else None
+
+    def nodes(self):
+        if self._nodes is None:
+            st = self.pvesh("/cluster/status")
+            self._nodes = {n["name"]: n for n in st if n["type"] == "node"}
+            for n in self._nodes.values():
+                if n.get("local"):
+                    self._local = n
+        return self._nodes
+
+    def local_node(self):
+        self.nodes()
+        return self._local["name"] if ON_PVE and self._local else None
+
+    def on(self, node, argv, input=None, check=True, timeout=None):
+        """Run a command (list) on a node as root."""
+        n = self.nodes().get(node) or die(f"unknown node {node}")
+        host = "localhost" if ON_PVE and n.get("local") else n["ip"]
+        return self._ssh(host, shlex.join(argv) if isinstance(argv, list) else argv,
+                         input=input, check=check, timeout=timeout)
+
+    def resources(self, kind):
+        return self.pvesh("/cluster/resources", "--type", kind)
+
+
+C = Cluster()
+
+
+# ---------------------------------------------------------------- helpers
+
+def parse_ttl(s):
+    if s in ("never", "0", "none"):
+        return None
+    m = re.fullmatch(r"(\d+)\s*([mhdw])", s.strip().lower())
+    if not m:
+        die(f"bad TTL {s!r}: use e.g. 30m, 4h, 2d, 1w or never")
+    return int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2)]
+
+
+def fmt_time(epoch):
+    if epoch is None:
+        return "never"
+    dt = datetime.fromtimestamp(epoch).astimezone()
+    left = epoch - time.time()
+    if left <= 0:
+        rel = "EXPIRED"
+    elif left < 3600:
+        rel = f"in {int(left // 60)}m"
+    elif left < 172800:
+        rel = f"in {left / 3600:.0f}h"
+    else:
+        rel = f"in {left / 86400:.0f}d"
+    return f"{dt:%Y-%m-%d %H:%M} ({rel})"
+
+
+def describe(expires, note):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lines = ["Temporary test VM managed by tmpvm (~/.claude/skills/tmpvm).",
+             f"Created: {now}",
+             f"tmpvm-expires={expires if expires is not None else 'never'}"]
+    if note:
+        lines.append(f"Note: {note}")
+    return "\n".join(lines)
+
+
+def expires_of(cfg):
+    m = re.search(r"tmpvm-expires=(\d+|never)", cfg.get("description", ""))
+    if not m or m.group(1) == "never":
+        return None
+    return int(m.group(1))
+
+
+def is_tmp(r):
+    return (r.get("type") == "qemu" and VMID_MIN <= int(r["vmid"]) <= VMID_MAX
+            and TAG in (r.get("tags") or "").split(";") and not r.get("template"))
+
+
+def tmp_vms():
+    return sorted((r for r in C.resources("vm") if is_tmp(r)), key=lambda r: r["vmid"])
+
+
+def find_vm(ref):
+    vms = tmp_vms()
+    hits = [r for r in vms if r.get("name") == ref or str(r["vmid"]) == str(ref)]
+    if not hits:
+        names = ", ".join(r.get("name", str(r["vmid"])) for r in vms) or "none"
+        die(f"no tmpvm called {ref!r} (tmpvms: {names})")
+    if len(hits) > 1:
+        die(f"{ref!r} matches several VMs: {[h['vmid'] for h in hits]}; use the VMID")
+    return hits[0]
+
+
+def vm_config(r):
+    return C.pvesh(f"/nodes/{r['node']}/qemu/{r['vmid']}/config")
+
+
+def vm_ip(r, quiet=True):
+    try:
+        res = C.pvesh(f"/nodes/{r['node']}/qemu/{r['vmid']}/agent/network-get-interfaces")
+    except RuntimeError:
+        return None
+    for iface in (res or {}).get("result", []):
+        name = iface.get("name", "")
+        if name == "lo" or name.startswith(("docker", "br-", "veth", "virbr", "cni", "flannel", "lxc")):
+            continue
+        for a in iface.get("ip-addresses", []):
+            ip = a.get("ip-address", "")
+            if a.get("ip-address-type") == "ipv4" and not ip.startswith(("127.", "169.254.")):
+                return ip
+    return None
+
+
+def wait_ip(r, timeout=240):
+    log(f"waiting for {r['name']} to report an IP (guest agent)...")
+    end = time.time() + timeout
+    while time.time() < end:
+        ip = vm_ip(r)
+        if ip:
+            return ip
+        time.sleep(3)
+    die(f"{r['name']} gave no IP within {timeout}s (is it booting? `tmpvm list`, Proxmox console)")
+
+
+def ssh_argv(ip, *cmd):
+    return ["ssh", *VM_SSH, f"{VM_USER}@{ip}", *cmd]
+
+
+def wait_ssh(name, ip, timeout=240):
+    log(f"waiting for ssh on {ip} and for cloud-init to finish...")
+    end = time.time() + timeout
+    while time.time() < end:
+        p = subprocess.run(ssh_argv(ip, "true"), capture_output=True, text=True)
+        if p.returncode == 0:
+            # 0 = done, 2 = done with recoverable warnings
+            p = subprocess.run(ssh_argv(ip, "cloud-init status --wait >/dev/null 2>&1; echo $?"),
+                               capture_output=True, text=True, timeout=max(30, end - time.time()))
+            rc = p.stdout.strip()
+            if rc not in ("0", "2"):
+                log(f"warning: cloud-init on {name} ended with status {rc} (`tmpvm ssh {name} cloud-init status --long`)")
+            return
+        time.sleep(3)
+    die(f"ssh to {VM_USER}@{ip} not up within {timeout}s")
+
+
+def node_free_mem():
+    return {n["node"]: n.get("maxmem", 0) - n.get("mem", 0)
+            for n in C.resources("node") if n.get("status") == "online"}
+
+
+def next_vmid(taken=()):
+    used = {int(r["vmid"]) for r in C.resources("vm")} | set(taken)
+    for i in range(VMID_MIN, VMID_MAX + 1):
+        if i not in used:
+            return i
+    die(f"no free VMID in {VMID_MIN}-{VMID_MAX}: destroy some tmpvms")
+
+
+def read_keys():
+    keys = [open(f).read().strip() for f in SSH_KEY_FILES if os.path.exists(f)]
+    if not keys:
+        die(f"no ssh public key found ({', '.join(SSH_KEY_FILES)}); set TMPVM_SSH_KEYS")
+    return "\n".join(keys) + "\n"
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_create(a):
+    if ON_PVE:
+        die("create from the workstation, not from a Proxmox node (it needs your ssh key)")
+    image = ALIASES.get(a.image, a.image)
+    if image not in IMAGES:
+        die(f"unknown image {a.image!r}; choose from {', '.join(IMAGES)}")
+    name = a.name or f"test-{secrets.token_hex(2)}"
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", name):
+        die(f"bad name {name!r}: lowercase letters, digits and dashes (it becomes the hostname)")
+    ttl = parse_ttl(a.ttl)
+    expires = int(time.time()) + ttl if ttl else None
+
+    vms = C.resources("vm")
+    if any(r.get("name") == name for r in vms):
+        die(f"a VM called {name!r} already exists")
+    tpl_name = template_name(image)
+    tpls = {r["node"]: r["vmid"] for r in vms if r.get("template") and r.get("name") == tpl_name}
+    if not tpls:
+        die(f"template {tpl_name} not found on any node: run `tmpvm build-images --image {image}`")
+    free = node_free_mem()
+    need = a.memory * 2**20 + 2**30  # VM + 1 GiB headroom for the host
+
+    if a.node:
+        if a.node not in free:
+            die(f"node {a.node} is not online (online: {', '.join(free)})")
+        target = a.node
+    else:
+        with_tpl = [n for n in tpls if n in free]
+        best_tpl = max(with_tpl, key=free.get) if with_tpl else None
+        if best_tpl and free[best_tpl] >= need:
+            target = best_tpl
+        else:
+            target = max(free, key=free.get)
+    if free[target] < need:
+        die(f"{target} has only {free[target] / 2**30:.1f} GiB free, {need / 2**30:.1f} GiB needed: "
+            "use --memory, --node or destroy something")
+    src = target if target in tpls else max((n for n in tpls if n in free), key=free.get, default=None)
+    if src is None:
+        die(f"no online node holds template {tpl_name}")
+    full = a.full or src != target
+    tid = tpls[src]
+
+    # clone (retry on a VMID race with a parallel create)
+    tried = []
+    for _ in range(5):
+        vmid = next_vmid(tried)
+        log(f"cloning {tpl_name} ({tid}@{src}) -> {name} ({vmid}), {'full' if full else 'linked'} clone...")
+        p = C.on(src, ["qm", "clone", str(tid), str(vmid), "--name", name, "--full", "1" if full else "0"],
+                 check=False)
+        if p.returncode == 0:
+            break
+        # another create grabbed this VMID at the same moment
+        if "already exists" not in (p.stderr or "") and "can't lock file" not in (p.stderr or ""):
+            die(f"clone failed: {p.stderr.strip()}")
+        tried.append(vmid)
+    else:
+        die("could not get a free VMID after 5 tries")
+
+    r = {"vmid": vmid, "node": src, "name": name}
+    try:
+        C.on(src, ["qm", "set", str(vmid),
+                   "--cores", str(a.cores), "--memory", str(a.memory), "--cpu", "host",
+                   "--tags", TAG, "--description", describe(expires, a.note), "--onboot", "0",
+                   "--agent", "enabled=1", "--ciuser", VM_USER, "--ipconfig0", "ip=dhcp",
+                   # Proxmox defaults to a full apt upgrade on first boot (minutes); opt in with --upgrade
+                   "--ciupgrade", "1" if a.upgrade else "0"])
+        C.on(src, f'f=$(mktemp) && cat > "$f" && qm set {vmid} --sshkeys "$f"; rc=$?; rm -f "$f"; exit $rc',
+             input=read_keys())
+        if src != target:  # before the resize, so the copy stays small
+            log(f"migrating {name} {src} -> {target} (offline)...")
+            C.on(src, ["qm", "migrate", str(vmid), target])
+            r["node"] = target
+        cfg = C.pvesh(f"/nodes/{target}/qemu/{vmid}/config")
+        m = re.search(r"size=(\d+)G", cfg.get("scsi0", ""))
+        cur = int(m.group(1)) if m else 0
+        if a.disk > cur:
+            C.on(target, ["qm", "resize", str(vmid), "scsi0", f"{a.disk}G"])
+        elif a.disk < cur:
+            log(f"note: template disk is {cur}G, keeping that (disks cannot shrink)")
+        log(f"starting {name} on {target}...")
+        C.on(target, ["qm", "start", str(vmid)])
+    except (RuntimeError, SystemExit) as e:
+        log(f"create failed, removing half-made VM {vmid}: {e}")
+        C.on(r["node"], ["qm", "destroy", str(vmid), "--purge", "1"], check=False)
+        raise
+
+    if a.no_wait:
+        print(json.dumps({"name": name, "vmid": vmid, "node": target, "ip": None,
+                          "user": VM_USER, "expires": fmt_time(expires)}) if a.json else
+              f"started {name} (vmid {vmid} on {target}); `tmpvm ip {name}` once it boots")
+        return
+    ip = wait_ip(r)
+    wait_ssh(name, ip)
+    if a.snapshot:
+        C.on(target, ["qm", "snapshot", str(vmid), "clean", "--description", "fresh install, made by tmpvm create"])
+        log("took snapshot 'clean'")
+    if a.json:
+        print(json.dumps({"name": name, "vmid": vmid, "node": target, "ip": ip, "user": VM_USER,
+                          "image": image, "expires": fmt_time(expires),
+                          "ssh": shlex.join(ssh_argv(ip))}))
+    else:
+        print(f"READY {name}  vmid={vmid}  node={target}  ip={ip}  image={image}  expires={fmt_time(expires)}")
+        print(f"  ssh:  tmpvm ssh {name}      (or: ssh {VM_USER}@{ip})")
+
+
+def cmd_list(a):
+    rows = []
+    for r in tmp_vms():
+        cfg = vm_config(r)
+        ip = vm_ip(r) if r.get("status") == "running" else None
+        rows.append({"name": r.get("name"), "vmid": r["vmid"], "node": r["node"], "status": r.get("status"),
+                     "ip": ip, "cores": cfg.get("cores"), "memory_mb": cfg.get("memory"),
+                     "disk_gb": int((re.search(r"size=(\d+)G", cfg.get("scsi0", "")) or [0, 0])[1]), "expires_epoch": expires_of(cfg),
+                     "expires": fmt_time(expires_of(cfg))})
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return
+    if not rows:
+        print("no tmpvms")
+        return
+    hdr = ["NAME", "VMID", "NODE", "STATUS", "IP", "CPU", "MEM", "DISK", "EXPIRES"]
+    data = [[x["name"], x["vmid"], x["node"], x["status"], x["ip"] or "-", x["cores"],
+             f"{int(x['memory_mb'] or 0) // 1024}G", f"{x['disk_gb']}G", x["expires"]] for x in rows]
+    w = [max(len(str(c)) for c in col) for col in zip(hdr, *data)]
+    for row in [hdr, *data]:
+        print("  ".join(str(c).ljust(n) for c, n in zip(row, w)).rstrip())
+
+
+def running_ip(ref):
+    r = find_vm(ref)
+    if r.get("status") != "running":
+        die(f"{r['name']} is {r.get('status')}; `tmpvm start {r['name']}`")
+    return r, (vm_ip(r) or wait_ip(r, timeout=120))
+
+
+def cmd_ip(a):
+    print(running_ip(a.name)[1])
+
+
+def cmd_ssh(a):
+    _, ip = running_ip(a.name)
+    os.execvp("ssh", ssh_argv(ip, *a.command))
+
+
+def cmd_start(a):
+    for ref in a.names:
+        r = find_vm(ref)
+        if r.get("status") != "running":
+            C.on(r["node"], ["qm", "start", str(r["vmid"])])
+        if not a.no_wait:
+            ip = wait_ip(r)
+            wait_ssh(r["name"], ip)
+            print(f"{r['name']} running at {ip}")
+        else:
+            print(f"{r['name']} started")
+
+
+def cmd_stop(a):
+    for ref in a.names:
+        r = find_vm(ref)
+        if r.get("status") == "running":
+            log(f"shutting down {r['name']} (forced after {a.timeout}s)...")
+            C.on(r["node"], ["qm", "shutdown", str(r["vmid"]), "--timeout", str(a.timeout), "--forceStop", "1"])
+        print(f"{r['name']} stopped")
+
+
+def cmd_reboot(a):
+    r = find_vm(a.name)
+    C.on(r["node"], ["qm", "reboot", str(r["vmid"])])
+    time.sleep(5)
+    ip = wait_ip(r)
+    wait_ssh(r["name"], ip)
+    print(f"{r['name']} back up at {ip}")
+
+
+def cmd_snapshot(a):
+    r = find_vm(a.name)
+    C.on(r["node"], ["qm", "snapshot", str(r["vmid"]), a.snap, "--description", "made by tmpvm"])
+    print(f"snapshot {a.snap!r} of {r['name']} taken")
+
+
+def cmd_rollback(a):
+    r = find_vm(a.name)
+    was_running = r.get("status") == "running"
+    C.on(r["node"], ["qm", "rollback", str(r["vmid"]), a.snap, "--start", "1" if was_running else "0"])
+    print(f"{r['name']} rolled back to {a.snap!r}")
+    if was_running and not a.no_wait:
+        ip = wait_ip(r)
+        wait_ssh(r["name"], ip)
+        print(f"{r['name']} running at {ip}")
+
+
+def cmd_snapshots(a):
+    r = find_vm(a.name)
+    print(C.on(r["node"], ["qm", "listsnapshot", str(r["vmid"])]).stdout.rstrip())
+
+
+def cmd_extend(a):
+    r = find_vm(a.name)
+    cfg = vm_config(r)
+    ttl = parse_ttl(a.ttl)
+    expires = int(time.time()) + ttl if ttl else None
+    desc = re.sub(r"tmpvm-expires=(\d+|never)", f"tmpvm-expires={expires if expires else 'never'}",
+                  cfg.get("description", "")) or describe(expires, None)
+    C.on(r["node"], ["qm", "set", str(r["vmid"]), "--description", desc])
+    print(f"{r['name']} now expires {fmt_time(expires)}")
+
+
+def destroy(r):
+    vmid = str(r["vmid"])
+    if r.get("status") == "running":
+        C.on(r["node"], ["qm", "stop", vmid, "--skiplock", "1"], check=False)
+    C.on(r["node"], ["qm", "destroy", vmid, "--purge", "1", "--destroy-unreferenced-disks", "1", "--skiplock", "1"])
+    print(f"destroyed {r.get('name')} (vmid {vmid} on {r['node']})")
+
+
+def cmd_destroy(a):
+    if a.all:
+        targets = tmp_vms()
+    elif a.names:
+        targets = [find_vm(n) for n in a.names]
+    else:
+        die("name the VMs to destroy, or pass --all")
+    if not targets:
+        print("no tmpvms to destroy")
+    for r in targets:
+        destroy(r)
+
+
+def cmd_reap(a):
+    now = time.time()
+    local = C.local_node()
+    n = 0
+    for r in tmp_vms():
+        if local and r["node"] != local:
+            continue  # each node's timer reaps only its own VMs
+        exp = expires_of(vm_config(r))
+        if exp is not None and exp <= now:
+            n += 1
+            if a.dry_run:
+                print(f"would destroy {r['name']} (vmid {r['vmid']}, expired {fmt_time(exp)})")
+            else:
+                destroy(r)
+    if n == 0:
+        print("nothing expired")
+
+
+REAPER_UNITS = {
+    "/etc/systemd/system/tmpvm-reap.service": f"""[Unit]
+Description=Destroy expired tmpvm test VMs on this node
+After=pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 {REAPER_PATH} reap
+""",
+    "/etc/systemd/system/tmpvm-reap.timer": """[Unit]
+Description=Reap expired tmpvm test VMs every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+}
+
+
+def cmd_install_reaper(a):
+    if ON_PVE:
+        die("run install-reaper from the workstation")
+    src = open(os.path.abspath(__file__)).read()
+    for node in sorted(C.nodes()):
+        if not C.nodes()[node].get("online"):
+            log(f"skipping {node}: offline")
+            continue
+        C.on(node, f"install -m 0755 /dev/stdin {REAPER_PATH}", input=src)
+        for path, body in REAPER_UNITS.items():
+            C.on(node, f"cat > {path}", input=body)
+        C.on(node, "systemctl daemon-reload && systemctl enable --now tmpvm-reap.timer")
+        print(f"{node}: reaper installed ({REAPER_PATH}, tmpvm-reap.timer every 15 min)")
+
+
+def cmd_uninstall_reaper(a):
+    for node in sorted(C.nodes()):
+        C.on(node, "systemctl disable --now tmpvm-reap.timer 2>/dev/null; "
+                   f"rm -f {' '.join(REAPER_UNITS)} {REAPER_PATH}; systemctl daemon-reload", check=False)
+        print(f"{node}: reaper removed")
+
+
+def cmd_images(a):
+    vms = C.resources("vm")
+    for img in IMAGES:
+        tpl = template_name(img)
+        nodes = sorted(r["node"] for r in vms if r.get("template") and r.get("name") == tpl)
+        mark = " (default)" if img == DEFAULT_IMAGE else ""
+        print(f"{img}{mark}: template {tpl} on {', '.join(nodes) or 'NO NODE: run tmpvm build-images'}")
+    for n, f in sorted(node_free_mem().items()):
+        print(f"{n}: {f / 2**30:.1f} GiB RAM free")
+
+
+def ensure_snippets():
+    st = C.pvesh("/storage/local")
+    content = st.get("content", "").split(",")
+    if "snippets" not in content:
+        log("enabling 'snippets' content on storage 'local' (for the template build's cloud-init vendor-data)")
+        C._ssh(C.entry, shlex.join(["pvesm", "set", "local", "--content", ",".join(content + ["snippets"])]))
+
+
+def build_one(node, nodeid, image, rebuild):
+    """Build template tmpvm-<image> on one node. Runs in a thread per node."""
+    spec, tpl, vmid = IMAGES[image], template_name(image), template_vmid(image, nodeid)
+    say = lambda m: log(f"[{node}] {tpl}: {m}")
+    existing = {int(r["vmid"]): r for r in C.resources("vm")}
+    if vmid in existing:
+        r = existing[vmid]
+        if r.get("name") != tpl:
+            raise RuntimeError(f"VMID {vmid} is taken by {r.get('name')!r}, not a tmpvm template")
+        if not rebuild:
+            say("already built (use --rebuild to refresh)")
+            return
+        say("destroying old template (fails if linked clones still use it: destroy those first)")
+        C.on(node, ["qm", "destroy", str(vmid), "--purge", "1"])
+    img = f"{IMAGE_DIR}/{spec['file']}"
+    say("downloading/verifying the cloud image...")
+    C.on(node, f"""set -e
+mkdir -p {IMAGE_DIR} /var/lib/vz/snippets
+cd {IMAGE_DIR}
+curl -fsSL -o {image}.sums {spec['base']}/{spec['sums']}
+want=$(awk -v f={spec['file']} '{{n=$2; sub(/^\\*/, "", n); if (n == f) print $1}}' {image}.sums)
+[ -n "$want" ] || {{ echo "no checksum for {spec['file']}" >&2; exit 1; }}
+if ! echo "$want  {spec['file']}" | {spec['algo']}sum -c --status 2>/dev/null; then
+  curl -fsSL -o {spec['file']}.part {spec['base']}/{spec['file']}
+  mv {spec['file']}.part {spec['file']}
+  echo "$want  {spec['file']}" | {spec['algo']}sum -c --status || {{ echo "checksum mismatch" >&2; exit 1; }}
+fi""", timeout=1800)
+    C.on(node, f"cat > /var/lib/vz/snippets/{SNIPPET}", input=BUILD_VENDOR_DATA)
+    say(f"creating VM {vmid} and booting it once (guest agent, apt upgrade, wipe machine-id)...")
+    C.on(node, ["qm", "create", str(vmid), "--name", tpl, "--tags", "tmpvm-template",
+                "--description", f"tmpvm template: {image} cloud image ({spec['base']}/{spec['file']}), "
+                                 f"built {datetime.now(timezone.utc):%Y-%m-%d} by `tmpvm build-images`",
+                "--memory", "2048", "--cores", "2", "--cpu", "host", "--ostype", "l26",
+                "--net0", "virtio,bridge=vmbr0", "--scsihw", "virtio-scsi-single",
+                "--scsi0", f"local-lvm:0,import-from={img},discard=on,ssd=1",
+                "--ide2", "local-lvm:cloudinit", "--boot", "order=scsi0",
+                "--serial0", "socket", "--vga", "serial0", "--agent", "enabled=1",
+                "--ipconfig0", "ip=dhcp", "--cicustom", f"vendor=local:snippets/{SNIPPET}"], timeout=1800)
+    try:
+        C.on(node, ["qm", "resize", str(vmid), "scsi0", f"{TEMPLATE_DISK_GB}G"])
+        C.on(node, ["qm", "start", str(vmid)])
+        end = time.time() + 1200
+        while time.time() < end:
+            time.sleep(10)
+            if "stopped" in C.on(node, ["qm", "status", str(vmid)]).stdout:
+                break
+        else:
+            raise RuntimeError("the build boot did not power off within 20 min (look at the VM's serial console)")
+        C.on(node, ["qm", "set", str(vmid), "--delete", "cicustom"])
+        C.on(node, ["qm", "template", str(vmid)])
+    except Exception:
+        say("build failed; removing the half-built VM")
+        C.on(node, ["qm", "stop", str(vmid)], check=False)
+        C.on(node, ["qm", "destroy", str(vmid), "--purge", "1"], check=False)
+        raise
+    say(f"done (template {vmid})")
+
+
+def cmd_build_images(a):
+    if ON_PVE:
+        die("run build-images from the workstation")
+    from concurrent.futures import ThreadPoolExecutor
+    images = [ALIASES.get(i, i) for i in (a.image or IMAGES)]
+    for i in images:
+        if i not in IMAGES:
+            die(f"unknown image {i!r}; choose from {', '.join(IMAGES)}")
+    nodes = {n: v for n, v in C.nodes().items() if v.get("online") and (not a.node or n in a.node)}
+    if not nodes:
+        die("no matching online node")
+    ensure_snippets()
+
+    def per_node(item):
+        node, info = item
+        for image in images:  # one image at a time per node, nodes in parallel
+            build_one(node, info["nodeid"], image, a.rebuild)
+
+    errors = []
+    with ThreadPoolExecutor(len(nodes)) as ex:
+        for item, fut in [(it, ex.submit(per_node, it)) for it in nodes.items()]:
+            try:
+                fut.result()
+            except Exception as e:
+                errors.append(f"{item[0]}: {e}")
+    for e in errors:
+        log(f"error: {e}")
+    if errors:
+        sys.exit(1)
+    cmd_images(a)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tmpvm", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("create", help="clone a template, boot it, wait until ssh works")
+    c.add_argument("name", nargs="?", help="VM name and hostname (default test-XXXX)")
+    c.add_argument("--image", "-i", default=DEFAULT_IMAGE, help=f"{', '.join(IMAGES)} (default {DEFAULT_IMAGE})")
+    c.add_argument("--cores", "-c", type=int, default=2)
+    c.add_argument("--memory", "-m", type=int, default=4096, help="MiB (default 4096)")
+    c.add_argument("--disk", "-d", type=int, default=32, help="GiB (default 32, min 8)")
+    c.add_argument("--node", "-n", help="pve1|pve2|pve3 (default: most free RAM, preferring a node with the template)")
+    c.add_argument("--ttl", "-t", default=DEFAULT_TTL, help=f"auto-destroy after 30m/4h/2d/1w or never (default {DEFAULT_TTL})")
+    c.add_argument("--note", help="free text stored in the VM's description")
+    c.add_argument("--full", action="store_true", help="full clone instead of a linked clone")
+    c.add_argument("--upgrade", action="store_true", help="apt upgrade on first boot (adds minutes)")
+    c.add_argument("--snapshot", "-s", action="store_true", help="take a 'clean' snapshot once it is ready")
+    c.add_argument("--no-wait", action="store_true", help="return right after starting it")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_create)
+
+    c = sub.add_parser("list", aliases=["ls"], help="list tmpvms")
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(fn=cmd_list)
+
+    c = sub.add_parser("ip", help="print a VM's IPv4")
+    c.add_argument("name")
+    c.set_defaults(fn=cmd_ip)
+
+    c = sub.add_parser("ssh", help="ssh into a VM, or run a command there")
+    c.add_argument("name")
+    c.add_argument("command", nargs=argparse.REMAINDER)
+    c.set_defaults(fn=cmd_ssh)
+
+    for nm, fn, hlp in [("start", cmd_start, "start VMs and wait for ssh"), ("stop", cmd_stop, "shut VMs down (kept)")]:
+        c = sub.add_parser(nm, help=hlp)
+        c.add_argument("names", nargs="+")
+        if nm == "start":
+            c.add_argument("--no-wait", action="store_true")
+        else:
+            c.add_argument("--timeout", type=int, default=60)
+        c.set_defaults(fn=fn)
+
+    c = sub.add_parser("reboot", help="reboot a VM and wait for ssh")
+    c.add_argument("name")
+    c.set_defaults(fn=cmd_reboot)
+
+    c = sub.add_parser("snapshot", help="take a disk snapshot (default name: clean)")
+    c.add_argument("name")
+    c.add_argument("snap", nargs="?", default="clean")
+    c.set_defaults(fn=cmd_snapshot)
+
+    c = sub.add_parser("rollback", help="roll back to a snapshot (default: clean)")
+    c.add_argument("name")
+    c.add_argument("snap", nargs="?", default="clean")
+    c.add_argument("--no-wait", action="store_true")
+    c.set_defaults(fn=cmd_rollback)
+
+    c = sub.add_parser("snapshots", help="list a VM's snapshots")
+    c.add_argument("name")
+    c.set_defaults(fn=cmd_snapshots)
+
+    c = sub.add_parser("extend", help="reset the expiry to now + TTL (or never)")
+    c.add_argument("name")
+    c.add_argument("ttl")
+    c.set_defaults(fn=cmd_extend)
+
+    c = sub.add_parser("destroy", aliases=["rm"], help="stop and delete tmpvms")
+    c.add_argument("names", nargs="*")
+    c.add_argument("--all", action="store_true", help="every tmpvm")
+    c.set_defaults(fn=cmd_destroy)
+
+    c = sub.add_parser("reap", help="destroy expired tmpvms (the nodes' timer runs this)")
+    c.add_argument("--dry-run", action="store_true")
+    c.set_defaults(fn=cmd_reap)
+
+    sub.add_parser("install-reaper", help="install the auto-destroy timer on every node").set_defaults(fn=cmd_install_reaper)
+    sub.add_parser("uninstall-reaper", help="remove the timer").set_defaults(fn=cmd_uninstall_reaper)
+    sub.add_parser("images", help="images, where their templates are, free RAM").set_defaults(fn=cmd_images)
+
+    c = sub.add_parser("build-images", help="build the cloud-image templates on every node")
+    c.add_argument("--image", "-i", action="append", help="only this image (repeatable)")
+    c.add_argument("--node", "-n", action="append", help="only this node (repeatable)")
+    c.add_argument("--rebuild", action="store_true", help="replace existing templates (fresh packages)")
+    c.set_defaults(fn=cmd_build_images)
+
+    a = p.parse_args()
+    try:
+        a.fn(a)
+    except RuntimeError as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        die("interrupted", 130)
+
+
+if __name__ == "__main__":
+    main()
